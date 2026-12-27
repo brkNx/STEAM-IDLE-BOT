@@ -577,6 +577,7 @@
   <script>
     // ── State ──
     let currentStatus = 'offline';
+    let currentGames = [];
 
     // ── Toast system ──
     function toast(msg, type = 'info') {
@@ -638,10 +639,16 @@
     async function submitGuard() {
       const code = document.getElementById('guardCode').value.trim();
       if (!code) return;
-      await api('POST', '/api/guard', { code });
-      document.getElementById('guardModal').classList.remove('show');
-      document.getElementById('guardCode').value = '';
-      toast('Kod gönderildi', 'info');
+
+      const data = await api('POST', '/api/guard', { code });
+      if (data.success) {
+        document.getElementById('guardModal').classList.remove('show');
+        document.getElementById('guardCode').value = '';
+        toast('Kod gönderildi', 'info');
+      } else {
+        // Kod kabul edilmediyse modal açık kalsın ki tekrar denenebilsin
+        toast(data.error || 'Kod gönderilemedi', 'error');
+      }
     }
 
     // Enter key for guard
@@ -679,18 +686,21 @@
       if (data.success) {
         toast('Oyun kaldırıldı', 'info');
         renderGames(data.games);
+      } else {
+        toast(data.error || 'Oyun kaldırılamadı', 'error');
       }
     }
 
     // ── Render Games ──
     function renderGames(games) {
+      currentGames = Array.isArray(games) ? games : [];
       const el = document.getElementById('gameList');
-      if (!games.length) {
+      if (!currentGames.length) {
         el.innerHTML = '<div class="empty-state">Henüz oyun eklenmemiş</div>';
         return;
       }
 
-      el.innerHTML = games.map(g => `
+      el.innerHTML = currentGames.map(g => `
         <div class="game-item">
           <div class="game-icon">
             <img src="https://cdn.cloudflare.steamstatic.com/steam/apps/${g.appId}/capsule_184x69.jpg"
@@ -716,6 +726,7 @@
     async function pollStatus() {
       try {
         const data = await api('GET', '/api/status');
+        const prevStatus = currentStatus;
         currentStatus = data.status;
 
         // Status dot
@@ -727,12 +738,15 @@
         const labels = {
           offline: 'Bağlantı yok',
           logging_in: 'Giriş yapılıyor...',
-          online: `<strong>${data.username}</strong> olarak bağlı`,
-          error: `Hata: ${data.error || 'Bilinmeyen'}`,
+          online: `<strong>${escHtml(data.username || '')}</strong> olarak bağlı`,
+          error: `Hata: ${escHtml(data.error || 'Bilinmeyen')}`,
           guard_required: 'Steam Guard kodu bekleniyor...',
         };
-        txt.innerHTML = labels[data.status] || data.status;
-        if (data.steamId) txt.innerHTML += ` — <span class="steam-id">${data.steamId}</span>`;
+        txt.innerHTML = labels[data.status] || escHtml(data.status);
+        if (data.steamId) txt.innerHTML += ` — <span class="steam-id">${escHtml(data.steamId)}</span>`;
+
+        // Durum değiştiyse listeyi yeniden çiz (AKTİF rozeti giriş sonrası gelmiyordu)
+        if (prevStatus !== data.status) renderGames(currentGames);
 
         // Login/Logout buttons
         const isLoggedIn = data.status === 'online';
@@ -747,10 +761,14 @@
         document.getElementById('infoGames').textContent = data.games?.length || 0;
 
         // Guard modal
+        const modal = document.getElementById('guardModal');
         if (data.status === 'guard_required') {
-          document.getElementById('guardModal').classList.add('show');
+          modal.classList.add('show');
           const src = data.guardType === 'email' ? `e-posta (${data.guardDomain})` : 'mobil authenticator (2FA)';
           document.getElementById('guardText').textContent = `Kaynak: ${src} — Kodunuzu girin:`;
+        } else {
+          // Guard kodu beklenmiyorsa (yeniden giriş, bağlantı kopması, hata) modal açık kalmasın
+          modal.classList.remove('show');
         }
 
       } catch (e) {

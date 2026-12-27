@@ -18,6 +18,7 @@ app.use(express.static(path.join(__dirname, "public")));
 
 // ── State ──────────────────────────────────────────────────────────
 let client = null;
+let guardCallback = null;      // Steam Guard kodu beklenirken dolan callback
 let state = {
   status: "offline",        // offline | logging_in | online | error | guard_required
   steamId: null,
@@ -49,16 +50,27 @@ app.get("/api/games", (req, res) => {
 // Oyun ekle
 app.post("/api/games", (req, res) => {
   const { appId, name } = req.body;
-  if (!appId) return res.status(400).json({ error: "appId gerekli" });
+  if (appId === undefined || appId === null || appId === "") {
+    return res.status(400).json({ error: "appId gerekli" });
+  }
+  if (typeof appId !== "number" && typeof appId !== "string") {
+    return res.status(400).json({ error: "appId sayı olmalı" });
+  }
 
-  const id = parseInt(appId, 10);
-  if (isNaN(id)) return res.status(400).json({ error: "appId sayı olmalı" });
+  // parseInt("730abc") -> 730 olduğu için Number + tam sayı kontrolü kullanıyoruz
+  const id = Number(appId);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    return res.status(400).json({ error: "appId pozitif bir tam sayı olmalı" });
+  }
 
   if (savedGames.find((g) => g.appId === id)) {
     return res.status(409).json({ error: "Bu oyun zaten listede" });
   }
 
-  savedGames.push({ appId: id, name: name || `App ${id}` });
+  const cleanName =
+    typeof name === "string" && name.trim() ? name.trim().slice(0, 120) : `App ${id}`;
+
+  savedGames.push({ appId: id, name: cleanName });
 
   // Eğer online isek oyun listesini güncelle
   if (state.status === "online" && client) {
@@ -72,8 +84,16 @@ app.post("/api/games", (req, res) => {
 
 // Oyun sil
 app.delete("/api/games/:appId", (req, res) => {
-  const id = parseInt(req.params.appId, 10);
+  const id = Number(req.params.appId);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    return res.status(400).json({ error: "Geçersiz appId" });
+  }
+
+  const before = savedGames.length;
   savedGames = savedGames.filter((g) => g.appId !== id);
+  if (savedGames.length === before) {
+    return res.status(404).json({ error: "Bu oyun listede değil" });
+  }
 
   if (state.status === "online" && client) {
     const ids = savedGames.map((g) => g.appId);
@@ -91,13 +111,17 @@ app.post("/api/login", (req, res) => {
     return res.status(400).json({ error: "Kullanıcı adı ve şifre gerekli" });
   }
 
-  // Zaten bağlıysa önce çık
+  // Zaten bağlıysa önce çık. Referansı önce bırakıyoruz ki eski client'ın
+  // geç gelen error/disconnected olayları yeni oturumun durumunu bozmasın.
   if (client) {
-    try { client.logOff(); } catch (e) {}
+    const old = client;
     client = null;
+    try { old.logOff(); } catch (e) {}
   }
+  guardCallback = null;
 
-  client = new SteamUser({ autoRelogin: true });
+  const c = new SteamUser({ autoRelogin: true });
+  client = c;
 
   state = {
     ...state,
@@ -106,38 +130,44 @@ app.post("/api/login", (req, res) => {
     username: username,
     steamId: null,
     guardType: null,
+    guardDomain: null,
+    games: [],
   };
 
   // Steam Guard
-  client.on("steamGuard", (domain, callback) => {
+  c.on("steamGuard", (domain, callback) => {
+    if (client !== c) return; // eski oturum
     state.status = "guard_required";
     state.guardType = domain ? "email" : "2fa";
     state.guardDomain = domain || null;
 
     // Guard kodunu bekle
-    state._guardCallback = callback;
+    guardCallback = callback;
   });
 
   // Başarılı giriş
-  client.on("loggedOn", () => {
+  c.on("loggedOn", () => {
+    if (client !== c) return; // eski oturum
     state.status = "online";
-    state.steamId = client.steamID?.toString();
+    state.steamId = c.steamID?.toString();
     state.error = null;
     state.games = [...savedGames];
 
-    client.setPersona(SteamUser.EPersonaState.Invisible);
+    c.setPersona(SteamUser.EPersonaState.Invisible);
     const ids = savedGames.map((g) => g.appId);
-    client.gamesPlayed(ids);
+    c.gamesPlayed(ids);
 
     console.log(`[STEAM] Giriş başarılı — ${state.steamId}`);
     console.log(`[STEAM] Idle oyunlar: ${ids.join(", ")}`);
   });
 
   // Hata
-  client.on("error", (err) => {
+  c.on("error", (err) => {
+    if (client !== c) return; // eski oturum
     console.error("[STEAM] Hata:", err.message);
     state.status = "error";
     state.games = [];
+    guardCallback = null;
 
     switch (err.eresult) {
       case SteamUser.EResult.InvalidPassword:
@@ -155,8 +185,10 @@ app.post("/api/login", (req, res) => {
   });
 
   // Bağlantı kopma
-  client.on("disconnected", (eresult, msg) => {
+  c.on("disconnected", (eresult, msg) => {
+    if (client !== c) return; // eski oturum
     console.warn(`[STEAM] Bağlantı kesildi (${eresult}): ${msg ?? "?"}`);
+    guardCallback = null;
     if (state.status !== "error") {
       state.status = "offline";
       state.games = [];
@@ -164,7 +196,7 @@ app.post("/api/login", (req, res) => {
   });
 
   // Giriş
-  client.logOn({ accountName: username, password });
+  c.logOn({ accountName: username, password });
   res.json({ success: true, status: "logging_in" });
 });
 
@@ -172,23 +204,27 @@ app.post("/api/login", (req, res) => {
 app.post("/api/guard", (req, res) => {
   const { code } = req.body;
   if (!code) return res.status(400).json({ error: "Kod gerekli" });
+  if (typeof code !== "string") return res.status(400).json({ error: "Kod metin olmalı" });
 
-  if (state._guardCallback) {
-    state._guardCallback(code.trim());
-    state._guardCallback = null;
-    state.status = "logging_in";
-    res.json({ success: true });
-  } else {
-    res.status(400).json({ error: "Guard callback bulunamadı" });
+  if (!guardCallback) {
+    return res.status(400).json({ error: "Guard callback bulunamadı" });
   }
+
+  const callback = guardCallback;
+  guardCallback = null;
+  state.status = "logging_in";
+  callback(code.trim());
+  res.json({ success: true });
 });
 
 // Çıkış yap
 app.post("/api/logout", (req, res) => {
   if (client) {
-    client.logOff();
+    const old = client;
     client = null;
+    try { old.logOff(); } catch (e) {}
   }
+  guardCallback = null;
   state = {
     status: "offline",
     steamId: null,
@@ -197,6 +233,7 @@ app.post("/api/logout", (req, res) => {
     games: [],
     error: null,
     guardType: null,
+    guardDomain: null,
   };
   res.json({ success: true });
 });
